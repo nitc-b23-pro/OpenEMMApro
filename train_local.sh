@@ -27,12 +27,11 @@ missing=()
 for var in OPENEMMA_CONDA_ENV OPENEMMA_QWEN_PATH \
            OPENEMMA_TRAIN_DATAROOT OPENEMMA_TRAIN_VERSION \
            OPENEMMA_TEST_DATAROOT OPENEMMA_TEST_VERSION \
-           OPENEMMA_TEST_PLOT OPENEMMA_SKIP_TRAIN; do
+           OPENEMMA_TEST_PLOT OPENEMMA_SKIP_TRAIN OPENEMMA_START_FROM_SCRATCH; do
   [ -n "${!var:-}" ] || missing+=("$var")
 done
-# These must be present but may be empty (= auto-pick / fresh run).
+# OPENEMMA_TEST_CHECKPOINT must be present but may be empty (= auto-pick).
 [ -n "${OPENEMMA_TEST_CHECKPOINT+x}" ] || missing+=("OPENEMMA_TEST_CHECKPOINT")
-[ -n "${OPENEMMA_RESUME_FROM+x}" ] || missing+=("OPENEMMA_RESUME_FROM")
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "config/local.env is missing: ${missing[*]}" >&2
   echo "(see config/local.env.example for every required setting)" >&2
@@ -50,28 +49,36 @@ echo
 
 # ---- 1. Train (train + val on trainval) ------------------------------------
 if [ "$OPENEMMA_SKIP_TRAIN" != "1" ]; then
-  if [ -n "$OPENEMMA_RESUME_FROM" ]; then
-    # Resuming: keep this run's loss/ADE logs and continue them.
-    echo "Resuming training from: $OPENEMMA_RESUME_FROM"
-  else
-    # Fresh run: train_openemma.py appends to these logs if they already
-    # exist; move a previous run's copies aside so step 2 only sees this
-    # run's epochs.
-    backup=""
-    for f in epoch_loss.json val_epoch_losses.json val_ade_epochs.json; do
-      if [ -f "$f" ]; then
-        if [ -z "$backup" ]; then
-          backup="previous_run_$(date +%Y%m%d-%H%M%S)"
-          mkdir -p "$backup"
+  if [ "$OPENEMMA_START_FROM_SCRATCH" = "1" ]; then
+    # Start over at epoch 0: move the previous run's checkpoints, optimizer
+    # state, logs and plots into one archive folder (nothing is deleted), so
+    # none of them can be mistaken for this run's.
+    archive=""
+    for f in openemma_epoch[0-9]* resume_state.pt resume_state.pt.tmp \
+             epoch_loss.json val_epoch_losses.json val_ade_epochs.json \
+             ep_loss_graph.jpg val_ade_graph.jpg; do
+      if [ -e "$f" ]; then
+        if [ -z "$archive" ]; then
+          archive="previous_run_$(date +%Y%m%d-%H%M%S)"
+          mkdir -p "$archive"
         fi
-        mv "$f" "$backup/"
+        mv "$f" "$archive/"
       fi
     done
-    [ -z "$backup" ] || echo "Moved the previous run's loss/ADE logs to $backup/"
+    [ -z "$archive" ] || echo "Starting from scratch: moved the previous run to $archive/"
+    # One-shot switch: set it back to 0 so the next ./train_local.sh resumes
+    # this new run instead of starting over again.
+    sed -i 's/^OPENEMMA_START_FROM_SCRATCH=.*/OPENEMMA_START_FROM_SCRATCH=0/' config/local.env
+    echo "Set OPENEMMA_START_FROM_SCRATCH back to 0 in config/local.env (next start resumes)."
+    RESUME_MODE=""
+  else
+    # Default: continue after the newest saved checkpoint, or start at
+    # epoch 0 if there is none yet.
+    RESUME_MODE="auto"
   fi
 
   OPENEMMA_DATAROOT="$OPENEMMA_TRAIN_DATAROOT" OPENEMMA_VERSION="$OPENEMMA_TRAIN_VERSION" \
-    python train_openemma.py "$@"
+    OPENEMMA_RESUME_FROM="$RESUME_MODE" python train_openemma.py "$@"
 fi
 
 # ---- 2. Pick the checkpoint to test -----------------------------------------

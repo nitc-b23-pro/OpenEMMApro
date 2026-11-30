@@ -10,9 +10,10 @@ on nuScenes' official 700-scene train split and validates on the official
 150-scene val split. Final testing on the separate v1.0-test release is done
 by main.py, not here.
 
-Resuming: set OPENEMMA_RESUME_FROM to a checkpoint directory (e.g.
-openemma_epoch5) or to "latest" to continue an interrupted run from the
-epoch after that checkpoint, instead of starting again from epoch 0.
+Resuming: OPENEMMA_RESUME_FROM=auto (what train_local.sh passes unless
+OPENEMMA_START_FROM_SCRATCH=1) continues after the newest saved checkpoint,
+or starts at epoch 0 if there is none. "latest" or a checkpoint directory
+(e.g. openemma_epoch5) can also be given; empty = always start at epoch 0.
 """
 import os
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -70,9 +71,11 @@ MIN_PIXELS = 256 * 28 * 28
 MAX_PIXELS = 256 * 28 * 28
 
 # ---- Resume an interrupted run (optional) ---------------------------------
-# OPENEMMA_RESUME_FROM: empty = fresh run from epoch 0; "latest" = the newest
-# complete openemma_epochN/ checkpoint; or a checkpoint directory. Training
-# continues at the epoch after that checkpoint. The optimizer's state is
+# OPENEMMA_RESUME_FROM: empty = fresh run from epoch 0; "auto" = the newest
+# complete openemma_epochN/ checkpoint if there is one, else a fresh run;
+# "latest" = like auto but an error if there is none; or a checkpoint
+# directory. Training continues at the epoch after that checkpoint. The
+# optimizer's state is
 # restored too when RESUME_STATE_FILE (rewritten after every epoch) belongs to
 # that same checkpoint; otherwise the optimizer starts fresh.
 RESUME_FROM = os.environ.get("OPENEMMA_RESUME_FROM", "").strip()
@@ -86,16 +89,24 @@ def is_complete_checkpoint(path):
                                for f in ("adapter_config.json", "diffusion_head.pt", "action_stats.pt"))
 
 
+def latest_checkpoint():
+    found = []
+    for d in os.listdir("."):
+        m = re.fullmatch(r"openemma_epoch(\d+)", d)
+        if m and os.path.isdir(d) and is_complete_checkpoint(d):
+            found.append((int(m.group(1)), d))
+    return max(found)[1] if found else None
+
+
 def resolve_resume_checkpoint(spec):
-    if spec == "latest":
-        found = []
-        for d in os.listdir("."):
-            m = re.fullmatch(r"openemma_epoch(\d+)", d)
-            if m and os.path.isdir(d) and is_complete_checkpoint(d):
-                found.append((int(m.group(1)), d))
-        if not found:
+    """Checkpoint directory to resume from, or None for a fresh run."""
+    if not spec:
+        return None
+    if spec in ("auto", "latest"):
+        ckpt = latest_checkpoint()
+        if ckpt is None and spec == "latest":
             raise SystemExit("OPENEMMA_RESUME_FROM=latest, but no complete openemma_epochN/ checkpoint was found.")
-        return max(found)[1]
+        return ckpt
     if not (os.path.isdir(spec) and is_complete_checkpoint(spec)):
         raise SystemExit(f"OPENEMMA_RESUME_FROM={spec} is not a complete checkpoint directory "
                          "(needs adapter_config.json, adapter weights, diffusion_head.pt, action_stats.pt).")
@@ -115,14 +126,16 @@ def checkpoint_epoch(path):
     return int(m.group(1))
 
 
-if RESUME_FROM:
-    resume_ckpt = resolve_resume_checkpoint(RESUME_FROM)
+resume_ckpt = resolve_resume_checkpoint(RESUME_FROM)
+if resume_ckpt is not None:
     resume_epoch = checkpoint_epoch(resume_ckpt)
     START_EPOCH = resume_epoch + 1
     print(f"Resuming from {resume_ckpt} (epoch {resume_epoch}) -> continuing at epoch {START_EPOCH}")
     model = build_openemma(PRETRAINED, trained_checkpoint_path=resume_ckpt, is_trainable=True).cuda()
 else:
-    resume_ckpt, resume_epoch, START_EPOCH = None, None, 0
+    resume_epoch, START_EPOCH = None, 0
+    if RESUME_FROM == "auto":
+        print("No saved checkpoint found -- starting a fresh run at epoch 0.")
     model = build_openemma(PRETRAINED).cuda()
 processor = AutoProcessor.from_pretrained(PRETRAINED, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS)
 model.gradient_checkpointing_enable()
@@ -330,13 +343,13 @@ losses = load_json(LOSS_FILE)
 val_losses = load_json(VAL_LOSS_FILE)
 val_ade = load_json(VAL_ADE_FILE)
 
+# Drop log entries from epochs that are about to be (re-)trained -- left over
+# from an interrupted or older run -- so the logs and the best-checkpoint pick
+# only describe this run's epochs. On a fresh run that is every entry.
+for log in (losses, val_losses, val_ade):
+    for key in [k for k in log if k.startswith("epoch-") and int(k.split("-")[1]) >= START_EPOCH]:
+        del log[key]
 if resume_ckpt is not None:
-    # Drop log entries from epochs that are about to be re-trained (e.g. from
-    # the run that was interrupted), so the logs and the best-checkpoint pick
-    # only describe this run's epochs.
-    for log in (losses, val_losses, val_ade):
-        for key in [k for k in log if k.startswith("epoch-") and int(k.split("-")[1]) >= START_EPOCH]:
-            del log[key]
     if START_EPOCH >= EPOCHS:
         print(f"Checkpoint epoch {resume_epoch} is already the last epoch (EPOCHS={EPOCHS}) -- nothing left to train.")
 
