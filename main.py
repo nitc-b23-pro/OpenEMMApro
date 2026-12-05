@@ -4,15 +4,22 @@ Inference + ADE evaluation entrypoint for OpenEMMA on a Qwen2.5-VL-3B-
 Instruct backbone (build_model.py): loads a trained checkpoint, runs it
 over nuScenes scenes, reconstructs predicted trajectories with a
 kinematic bicycle-model integration, and reports per-scene ADE@1s/2s/3s.
+
+Scenes run in chunks of --chunk-size (default 10); each finished chunk is
+saved as one zip in --output-dir. Re-running the same command resumes at the
+first chunk without a zip, then writes the overall summary.json.
 """
 import argparse
 import os
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+import hashlib
 import json
+import shutil
 import time
-from datetime import datetime
+import zipfile
+import zlib
 from math import atan2
 
 import cv2
@@ -83,13 +90,18 @@ def predict_step(image_path, obs_velocities, obs_curvatures, model, processor):
     return pred[0].cpu().numpy().tolist(), raw_lang
 
 
-def run_inference_on_scenes(nusc, scenes, model, processor, output_dir, args):
+def run_inference_on_scenes(nusc, scenes, model, processor, output_dir, args, stats=None):
     results = []
     frame_count, frame_time_total = 0, 0.0
 
     for scene in scenes:
         name = scene["name"]
         token = scene["token"]
+
+        # Diffusion sampling starts from random noise: seed it per scene (from
+        # the scene's name, not its position in the run) so a scene gives the
+        # same prediction whether it runs in one go or after a resume.
+        torch.manual_seed((getattr(args, "seed", 0) + zlib.crc32(name.encode())) % (2 ** 31))
         first_sample_token, last_sample_token = scene["first_sample_token"], scene["last_sample_token"]
 
         front_camera_images, ego_poses, camera_params = [], [], []
@@ -217,7 +229,136 @@ def run_inference_on_scenes(nusc, scenes, model, processor, output_dir, args):
 
     print(f"Inference done on {len(results)} scene(s). Frames processed: {frame_count}, "
           f"average frame time: {frame_time_total / max(frame_count, 1):.3f}s")
+    if stats is not None:
+        stats["frame_count"] = frame_count
+        stats["frame_time_total"] = frame_time_total
     return results
+
+
+# ---- Chunked, resumable evaluation -------------------------------------------
+# Scenes are processed in chunks (default 10 scenes). Each finished chunk is
+# packed into one zip -- its plots/videos/logs plus chunk_meta.json and its
+# ade_results.jsonl rows -- and its loose files are removed. On every start,
+# chunks whose zip already exists (in --output-dir or any --resume-dirs) are
+# skipped and their results read back from the zip, so an interrupted run
+# picks up at the first unfinished chunk and the final summary covers all
+# scenes exactly as a single uninterrupted run would.
+CHUNK_META = "chunk_meta.json"
+CHUNK_RESULTS = "ade_results.jsonl"
+_STORED_EXTS = (".jpg", ".jpeg", ".png", ".mp4")   # already compressed
+
+
+def checkpoint_fingerprint(path):
+    """Cheap identity for a checkpoint directory: names + sizes of its files and
+    a hash of the small ones and of the first MB of the large ones."""
+    h = hashlib.sha256()
+    for fname in sorted(os.listdir(path)):
+        fpath = os.path.join(path, fname)
+        if not os.path.isfile(fpath):
+            continue
+        size = os.path.getsize(fpath)
+        h.update(f"{fname}:{size};".encode())
+        with open(fpath, "rb") as f:
+            h.update(f.read(1 << 20))
+    return h.hexdigest()[:16]
+
+
+def chunk_zip_name(idx, first, last):
+    return f"chunk_{idx:03d}_scenes_{first:03d}-{last:03d}.zip"
+
+
+def read_chunk_zip(path):
+    """(meta, results) from a finished chunk zip, or None if it is unreadable."""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            meta = json.loads(zf.read(CHUNK_META))
+            lines = zf.read(CHUNK_RESULTS).decode().splitlines() if CHUNK_RESULTS in zf.namelist() else []
+        return meta, [json.loads(line) for line in lines if line.strip()]
+    except (zipfile.BadZipFile, KeyError, OSError, ValueError):
+        return None
+
+
+def write_chunk_zip(src_dir, zip_path):
+    tmp_path = zip_path + ".tmp"
+    with zipfile.ZipFile(tmp_path, "w") as zf:
+        for fname in sorted(os.listdir(src_dir)):
+            compress = zipfile.ZIP_STORED if fname.lower().endswith(_STORED_EXTS) else zipfile.ZIP_DEFLATED
+            zf.write(os.path.join(src_dir, fname), arcname=fname, compress_type=compress)
+    with zipfile.ZipFile(tmp_path) as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(f"Corrupt entry {bad} in freshly written {tmp_path}")
+    os.replace(tmp_path, zip_path)
+
+
+def run_chunked_evaluation(nusc, args, output_dir):
+    scenes = list(nusc.scene)
+    size = max(1, args.chunk_size)
+    chunks = [scenes[i:i + size] for i in range(0, len(scenes), size)]
+    fingerprint = checkpoint_fingerprint(args.epoch)
+    search_dirs = [output_dir] + [d for d in (args.resume_dirs or []) if os.path.isdir(d)]
+
+    done = {}   # chunk index -> (meta, results)
+    for idx, chunk in enumerate(chunks):
+        zname = chunk_zip_name(idx, idx * size, idx * size + len(chunk) - 1)
+        for d in search_dirs:
+            zpath = os.path.join(d, zname)
+            if not os.path.exists(zpath):
+                continue
+            loaded = read_chunk_zip(zpath)
+            if loaded is None:
+                print(f"[resume] {zpath} is unreadable -- that chunk will be redone.")
+                continue
+            meta, results = loaded
+            if meta.get("scenes") != [s["name"] for s in chunk] or meta.get("version") != args.version:
+                raise SystemExit(f"{zpath} belongs to a different scene list/version -- use another --output-dir.")
+            if meta.get("checkpoint_fingerprint") != fingerprint:
+                raise SystemExit(f"{zpath} was made with a different checkpoint ({meta.get('checkpoint')}) -- "
+                                 "use another --output-dir for this checkpoint.")
+            if d != output_dir:
+                shutil.copy2(zpath, os.path.join(output_dir, zname))
+            done[idx] = (meta, results)
+            break
+
+    pending = [i for i in range(len(chunks)) if i not in done]
+    print(f"{len(scenes)} scenes in {len(chunks)} chunks of up to {size}: "
+          f"{len(done)} already done, {len(pending)} to run.")
+
+    if pending:
+        model, processor = load_model_and_processor(BASE_PRETRAINED, args.epoch)
+        for idx in pending:
+            chunk = chunks[idx]
+            first, last = idx * size, idx * size + len(chunk) - 1
+            print(f"==> Chunk {idx + 1}/{len(chunks)}: scenes {first}-{last}")
+            work_dir = os.path.join(output_dir, f"_work_chunk_{idx:03d}")
+            shutil.rmtree(work_dir, ignore_errors=True)   # leftovers of an interrupted attempt
+            os.makedirs(work_dir)
+            stats = {}
+            results = run_inference_on_scenes(nusc, chunk, model, processor, work_dir, args, stats=stats)
+            meta = {
+                "chunk_index": idx, "scenes": [s["name"] for s in chunk],
+                "version": args.version, "checkpoint": args.epoch,
+                "checkpoint_fingerprint": fingerprint, "seed": args.seed, "plot": args.plot,
+                "n_results": len(results), **stats,
+            }
+            with open(os.path.join(work_dir, CHUNK_META), "w") as f:
+                json.dump(meta, f, indent=4)
+            zpath = os.path.join(output_dir, chunk_zip_name(idx, first, last))
+            write_chunk_zip(work_dir, zpath)
+            shutil.rmtree(work_dir)
+            done[idx] = (meta, results)
+            print(f"==> Chunk {idx + 1}/{len(chunks)} saved: {zpath}")
+
+    all_results, frame_count, frame_time_total = [], 0, 0.0
+    for idx in range(len(chunks)):
+        meta, results = done[idx]
+        all_results.extend(results)
+        frame_count += meta.get("frame_count", 0)
+        frame_time_total += meta.get("frame_time_total", 0.0)
+    with open(os.path.join(output_dir, CHUNK_RESULTS), "w") as f:
+        for r in all_results:
+            f.write(json.dumps(r) + "\n")
+    return all_results, frame_count, frame_time_total
 
 
 if __name__ == "__main__":
@@ -231,18 +372,26 @@ if __name__ == "__main__":
     parser.add_argument("--dataroot", type=str, default="datasets/NuScenes")
     parser.add_argument("--version", type=str, default="v1.0-mini")
     parser.add_argument("--method", type=str, default="openemma")
+    # Fixed (not timestamped) so a restarted run finds its finished chunks.
+    parser.add_argument("--output-dir", type=str, default=None,
+                        help="Where chunk zips and the summary go "
+                             "(default: <model-path>_results/<method>/<version>). Use a different "
+                             "one per checkpoint.")
+    parser.add_argument("--chunk-size", type=int, default=10, help="Scenes per zip package.")
+    parser.add_argument("--resume-dirs", type=str, nargs="*", default=[],
+                        help="Extra (e.g. read-only Kaggle input) folders to look in for finished "
+                             "chunk zips; found ones are copied into --output-dir.")
+    parser.add_argument("--seed", type=int, default=0, help="Base seed for diffusion sampling.")
     args = parser.parse_args()
 
-    model, processor = load_model_and_processor(BASE_PRETRAINED, args.epoch)
-
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    output_dir = f"{args.model_path}_results/{args.method}/{timestamp}"
+    output_dir = args.output_dir or f"{args.model_path}_results/{args.method}/{args.version}"
     os.makedirs(output_dir, exist_ok=True)
+    print(f"Output directory: {output_dir}")
 
     nusc = NuScenes(version=args.version, dataroot=args.dataroot)
     print(f"Number of scenes: {len(nusc.scene)}")
 
-    results = run_inference_on_scenes(nusc, nusc.scene, model, processor, output_dir, args)
+    results, frame_count, frame_time_total = run_chunked_evaluation(nusc, args, output_dir)
 
     # Overall result for the whole split: mean of the per-scene metrics
     # (same convention as the per-scene ade_results.jsonl rows).
@@ -251,6 +400,7 @@ if __name__ == "__main__":
             "checkpoint": args.epoch, "dataroot": args.dataroot, "version": args.version,
             "n_scenes": len(results),
             "n_frames": int(sum(r["n_frames"] for r in results)),
+            "avg_frame_time_s": frame_time_total / max(frame_count, 1),
         }
         for key in ("ade1s", "ade2s", "ade3s", "avgade", "failure_rate"):
             summary[key] = float(np.mean([r[key] for r in results]))

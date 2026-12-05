@@ -103,5 +103,8 @@ fi
 echo "Testing checkpoint: $CKPT"
 
 # ---- 3. Test on the held-out test release -----------------------------------
+# Results go to one folder per checkpoint; re-running resumes an interrupted
+# test from its saved 10-scene zip packages.
 python main.py --epoch "$CKPT" --dataroot "$OPENEMMA_TEST_DATAROOT" \
-  --version "$OPENEMMA_TEST_VERSION" --plot "$OPENEMMA_TEST_PLOT"
+  --version "$OPENEMMA_TEST_VERSION" --plot "$OPENEMMA_TEST_PLOT" \
+  --output-dir "qwen_results/openemma/${OPENEMMA_TEST_VERSION}_$(basename "$CKPT")"
